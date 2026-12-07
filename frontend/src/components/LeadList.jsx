@@ -1,5 +1,6 @@
 import { formatRelative, minutesUntil } from "../lib/datetime.js";
 import StatusPill from "./StatusPill.jsx";
+import Icon from "./Icon.jsx";
 
 function LeadRow({ lead, active, onSelect, crm }) {
   const title = lead.name || (lead.ig_username ? `@${lead.ig_username}` : `ליד #${lead.id}`);
@@ -16,12 +17,11 @@ function LeadRow({ lead, active, onSelect, crm }) {
       >
         <div className="lead-row__top">
           <span className="lead-row__name">{lead.has_unread && <i className="unread-dot" aria-label="לא נקרא" />}{title}</span>
-          <span className="lead-row__time">{formatRelative(lead.updated_at)}</span>
+          {crm ? <StatusPill status={lead.status} label={lead.status_label} /> : <span className="lead-row__time">{formatRelative(lead.updated_at)}</span>}
         </div>
 
-        <p className="lead-row__preview" dir="auto">{lead.last_message ? (lead.last_message_direction === "out" ? "אתה: " : "") + lead.last_message : "טרם התקבלה הודעה"}</p>
+        <p className="lead-row__preview" dir="auto">{crm ? (lead.last_contact_at ? `${lead.last_contact_summary.replace(/^נשלחה הודעה: /, "שלחת ")} · ${formatRelative(lead.last_contact_at)}` : "עוד לא תיעדת פנייה") : lead.last_message ? (lead.last_message_direction === "out" ? "אתה: " : "") + lead.last_message : "טרם התקבלה הודעה"}</p>
         <div className="lead-row__bottom">
-          {crm && <StatusPill status={lead.status} label={lead.status_label} />}
           {lead.phone_display ? (
             <span className="lead-row__phone" dir="ltr">
               {lead.phone_display}
@@ -59,6 +59,18 @@ export default function LeadList({
     <section className="panel panel--list">
       <div className="list-controls">
         <div className="list-title"><h2>{crm ? "ניהול לידים" : "הודעות"}</h2><span>{total}</span></div>
+        <div className="list-filter">
+          <span className="list-filter__search"><Icon name="search" size={18} /><input type="search" className="input" aria-label="חיפוש" placeholder="חיפוש" value={search} onChange={(event) => onSearchChange(event.target.value)} /></span>
+          <select className="input" aria-label="סינון" value={activeStatus ? "status:" + activeStatus : "view:" + inboxView} onChange={(event) => {
+            const [kind, value] = event.target.value.split(":");
+            if (kind === "view") { onStatusChange(""); onInboxViewChange?.(value); } else { onInboxViewChange?.("all"); onStatusChange(value); }
+          }}>
+            <option value="view:all">הכל ({total})</option>
+            <option value="view:unread">לא נקראו</option>
+            {crm ? <option value="view:attention">לטיפול</option> : null}
+            {crm ? statuses.filter((status) => counts[status.value]).map((status) => <option key={status.value} value={"status:" + status.value}>{status.label} ({counts[status.value]})</option>) : null}
+          </select>
+        </div>
         <div className="inbox-tabs">{(crm ? [["all", "הכל"], ["unread", "לא נקראו"], ["attention", "לטיפול"]] : [["all", "הכל"], ["unread", "לא נקראו"]]).map(([value, label]) => <button type="button" key={value} aria-pressed={inboxView === value} onClick={() => onInboxViewChange?.(value)}>{label}</button>)}</div>
         <input
           type="search"

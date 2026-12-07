@@ -2,6 +2,10 @@ import { useCallback, useRef, useState } from "react";
 
 let nextId = 1;
 
+/**
+ * Short messages at the bottom. A toast with an action ("בטל") stays longer,
+ * so there is time to reach it with a thumb.
+ */
 export default function useToasts() {
   const [toasts, setToasts] = useState([]);
   const timers = useRef(new Map());
@@ -13,12 +17,13 @@ export default function useToasts() {
   }, []);
 
   const push = useCallback(
-    (message, tone = "info") => {
+    (message, tone = "info", action = null) => {
       const id = nextId++;
-      setToasts((current) => [...current, { id, message, tone }]);
+      // One action toast at a time: a newer undo replaces the older one.
+      setToasts((current) => [...(action ? current.filter((toast) => !toast.action) : current), { id, message, tone, action }]);
       timers.current.set(
         id,
-        setTimeout(() => dismiss(id), tone === "error" ? 6000 : 3000),
+        setTimeout(() => dismiss(id), action ? 7000 : tone === "error" ? 6000 : 3000),
       );
     },
     [dismiss],

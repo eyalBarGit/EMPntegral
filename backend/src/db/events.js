@@ -10,13 +10,32 @@ const toEvent = (doc) => ({
 });
 
 export async function log(leadId, type, data) {
+  const _id = new ObjectId().toHexString();
   await events().insertOne({
-    _id: new ObjectId().toHexString(),
+    _id,
     lead_id: leadId,
     type,
     data: data ?? null,
     created_at: nowDate(),
   });
+  return _id;
+}
+
+/** How many different leads you contacted or snoozed since `since` (undone ones excluded). */
+export async function countLeadsHandledSince(since, types) {
+  const ids = await events().distinct("lead_id", { type: { $in: types }, created_at: { $gte: since }, "data.undone": { $ne: true } });
+  return ids.length;
+}
+
+export async function findById(id) {
+  const doc = await events().findOne({ _id: id });
+  return doc ? toEvent(doc) : null;
+}
+
+/** Marks an event as undone, once. Returns false when it already was. */
+export async function markUndone(id) {
+  const result = await events().updateOne({ _id: id, "data.undone": { $ne: true } }, { $set: { "data.undone": true } });
+  return result.modifiedCount === 1;
 }
 
 export async function listForLead(leadId, limit = 100) {

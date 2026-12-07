@@ -146,6 +146,7 @@ async function ensureIndexes() {
     { key: { updated_at: -1 }, name: "by_updated" },
     { key: { created_at: -1 }, name: "by_created" },
     { key: { status: 1, call_time: 1 }, name: "by_due_call" },
+    { key: { next_action_at: 1 }, name: "by_next_action" },
   ]);
 
   await messages().createIndexes([

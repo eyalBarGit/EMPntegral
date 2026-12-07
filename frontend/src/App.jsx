@@ -8,8 +8,34 @@ import LeadList from "./components/LeadList.jsx";
 import LoginScreen from "./components/LoginScreen.jsx";
 import ToastStack from "./components/ToastStack.jsx";
 import useToasts from "./hooks/useToasts.js";
+import TodayView from "./components/TodayView.jsx";
+import WhatsAppSheet from "./components/WhatsAppSheet.jsx";
+import CallSheet from "./components/CallSheet.jsx";
+import AddLeadSheet from "./components/AddLeadSheet.jsx";
+import LeadSheet from "./components/LeadSheet.jsx";
+import BottomNav from "./components/BottomNav.jsx";
+import { formatDateTime } from "./lib/datetime.js";
 
 const POLL_MS = 15_000;
+
+/**
+ * A call you dialed from the app and have not logged yet. Kept in storage
+ * because the phone may unload the app while the dialer is in front; coming
+ * back reopens the "how did it go?" question by itself.
+ */
+const PENDING_CALL_KEY = "emp.pendingCall";
+const PENDING_CALL_MAX_MS = 3 * 60 * 60_000;
+const readPendingCall = () => {
+  try {
+    const pending = JSON.parse(localStorage.getItem(PENDING_CALL_KEY) ?? "null");
+    return pending && Date.now() - pending.at < PENDING_CALL_MAX_MS ? pending.lead : null;
+  } catch { return null; }
+};
+const savePendingCall = (lead) => { try { localStorage.setItem(PENDING_CALL_KEY, JSON.stringify({ lead, at: Date.now() })); } catch { /* private mode */ } };
+const clearPendingCall = () => { try { localStorage.removeItem(PENDING_CALL_KEY); } catch { /* private mode */ } };
+
+/** The home screen shortcut "ליד חדש" opens /#add. */
+const wantsAdd = () => window.location.hash === "#add";
 
 /** Telegram alerts link to /#lead-12, so the hash drives the selection. */
 const readHash = () => {
@@ -17,7 +43,14 @@ const readHash = () => {
   return match ? Number(match[1]) : null;
 };
 
-const readPage = () => window.location.hash.startsWith("#crm") ? "crm" : /^#(messages|lead-)/.test(window.location.hash) ? "messages" : "automations";
+// The today list is home: opening the app on the phone lands on what to do now.
+const readPage = () => {
+  const hash = window.location.hash;
+  if (hash.startsWith("#crm")) return "crm";
+  if (/^#(messages|lead-)/.test(hash)) return "messages";
+  if (hash.startsWith("#automations")) return "automations";
+  return "today";
+};
 
 export default function App() {
   const [page, setPage] = useState(readPage);
@@ -43,6 +76,21 @@ export default function App() {
   const [automationBusy, setAutomationBusy] = useState(false);
 
   const { toasts, push, dismiss } = useToasts();
+
+  const [today, setToday] = useState(null);
+  const [catalog, setCatalog] = useState(null);
+  /** { type: "whatsapp" | "call" | "lead" | "add", lead? } */
+  const [sheet, setSheet] = useState(() => (wantsAdd() ? { type: "add" } : null));
+  const sheetRef = useRef(sheet);
+  sheetRef.current = sheet;
+  const [sheetBusy, setSheetBusy] = useState(false);
+  /**
+   * "שלח לכולם ברצף": a snapshot of the new leads, worked through one
+   * WhatsApp sheet after another. Closing the sheet ends it.
+   */
+  const [queue, setQueue] = useState(null);
+  /** Where "back" goes from a lead opened outside the leads list. */
+  const returnTo = useRef(null);
 
   // Kept in a ref so the polling effect does not restart on every keystroke.
   const filters = useRef({ status, search });
@@ -81,6 +129,12 @@ export default function App() {
 
   const loadLeads = useCallback(async () => {
     const { status: s, search: q, page: currentPage } = filters.current;
+    if (currentPage === "today") {
+      const result = await api.today();
+      if (filters.current.page === "today") setToday(result);
+      return;
+    }
+    if (currentPage === "automations") return;
     const result = await api.leads({ status: s, search: q, hasPhone: currentPage === "crm" });
     if (filters.current.page !== currentPage) return;
     setLeads(result.leads);
@@ -121,8 +175,29 @@ export default function App() {
     return () => clearInterval(timer);
   }, [authenticated, page, status, search, selectedId, refresh]);
 
+  // Coming back from WhatsApp or the dialer should show the updated list at once.
   useEffect(() => {
-    const onHashChange = () => { setSelectedId(readHash()); setPage(readPage()); };
+    if (!authenticated) return undefined;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void refresh({ silent: true });
+      const pending = readPendingCall();
+      if (pending && !sheetRef.current) setSheet({ type: "call", lead: pending });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [authenticated, refresh]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setSelectedId(readHash());
+      setPage(readPage());
+      setQueue(null);
+      if (wantsAdd()) {
+        history.replaceState(null, "", "#today");
+        setSheet({ type: "add" });
+      } else setSheet(null);
+    };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
@@ -185,6 +260,130 @@ export default function App() {
     }).catch(handleError);
   }, [selectedId, detail?.lead.id]);
 
+  // ---- Manual follow-up actions, shared by the today list and the lead card ----
+
+  const loadCatalog = useCallback(async (fresh = false) => {
+    try { setCatalog(await api.templates(fresh)); }
+    catch (error) { handleError(error); setCatalog({ configured: true, categories: [], templates: [], error: "load_failed" }); }
+  }, [handleError]);
+
+  // A dialed call that was never logged comes back when the app opens again.
+  useEffect(() => {
+    if (!authenticated) return;
+    if (wantsAdd()) { history.replaceState(null, "", "#today"); return; }
+    const pending = readPendingCall();
+    if (pending && !sheetRef.current) setSheet({ type: "call", lead: pending });
+  }, [authenticated]);
+
+  const undoContact = useCallback(async (leadId, eventId) => {
+    try {
+      await api.undo(leadId, eventId);
+      push("בוטל");
+      await Promise.all([loadLeads(), selectedRef.current ? loadDetail(selectedRef.current) : null]);
+    } catch (error) { handleError(error); }
+  }, [handleError, loadDetail, loadLeads, push]);
+
+  const afterContact = useCallback(async (message, leadId, undo) => {
+    setSheet(null);
+    push(message, "info", undo ? { label: "בטל", run: () => void undoContact(leadId, undo) } : null);
+    await Promise.all([loadLeads(), selectedRef.current ? loadDetail(selectedRef.current) : null]).catch(handleError);
+  }, [handleError, loadDetail, loadLeads, push, undoContact]);
+
+  const runSheet = useCallback(async (work) => {
+    setSheetBusy(true);
+    try { await work(); }
+    catch (error) { handleError(error); }
+    finally { setSheetBusy(false); }
+  }, [handleError]);
+
+  const nextLabel = (lead) => lead.next_action_at ? ` · אזכיר ב-${formatDateTime(lead.next_action_at, meta?.timezone ?? "Asia/Jerusalem").slice(0, 5)}` : "";
+
+  const snooze = (lead, days) => {
+    void runSheet(async () => {
+      const result = await api.snooze(lead.id, days);
+      await afterContact(days === 1 ? "אזכיר מחר" : `אזכיר בעוד ${days} ימים`, lead.id, result.undo);
+    });
+  };
+
+  const contactActions = {
+    whatsapp: (lead) => { setSheet({ type: "whatsapp", lead }); if (!catalog) void loadCatalog(); },
+    /** Tapping "חייג": the dialer opens, and the question waits for your return. */
+    call: (lead) => { savePendingCall(lead); setSheet({ type: "call", lead }); },
+    logCall: (lead) => setSheet({ type: "call", lead }),
+    snooze,
+    queue: (leads) => {
+      setQueue({ leads, index: 0 });
+      setSheet({ type: "whatsapp", lead: leads[0] });
+      if (!catalog) void loadCatalog();
+    },
+    details: (lead) => setSheet({ type: "lead", lead }),
+    open: (lead) => { setSheet(null); returnTo.current = page; window.location.hash = `crm/lead-${lead.id}`; },
+  };
+
+  /** Opens the next lead in the queue, or ends it after the last one. */
+  const advanceQueue = (current) => {
+    const next = current.index + 1;
+    if (next >= current.leads.length) {
+      setQueue(null);
+      push(`סיימת את הרשימה: ${current.leads.length} לידים`);
+      return;
+    }
+    setQueue({ ...current, index: next });
+    setSheet({ type: "whatsapp", lead: current.leads[next] });
+  };
+
+  const onWhatsAppSent = ({ template, body, name }) => {
+    const lead = sheet.lead;
+    const current = queue;
+    void runSheet(async () => {
+      if (name && !lead.name) await api.patchLead(lead.id, { name });
+      const result = await api.logContact(lead.id, template ? { kind: "template", templateId: template.id, body } : { kind: "message" });
+      await afterContact(`תועד: ${result.lead.last_contact_summary}${nextLabel(result.lead)}`, lead.id, result.undo);
+      // Waiting for you when you come back from WhatsApp.
+      if (current) advanceQueue(current);
+    });
+  };
+
+  const closeSheet = () => { setSheet(null); setQueue(null); };
+
+  const onCallDone = (outcome, note) => {
+    const lead = sheet.lead;
+    void runSheet(async () => {
+      const result = await api.logContact(lead.id, { kind: "call", outcome, ...(note ? { note } : {}) });
+      clearPendingCall();
+      await afterContact(`תועד: ${result.lead.last_contact_summary}${nextLabel(result.lead)}`, lead.id, result.undo);
+    });
+  };
+
+
+  const onSaveNotes = (notes) => {
+    const lead = sheet.lead;
+    void runSheet(async () => {
+      const result = await api.patchLead(lead.id, { notes });
+      setSheet({ type: "lead", lead: result.lead });
+      push("ההערה נשמרה");
+      await loadLeads();
+    });
+  };
+
+  const onCreateLead = (input) => {
+    void runSheet(async () => {
+      try {
+        const { lead } = await api.createLead(input);
+        await afterContact("הליד נוסף");
+        setSheet({ type: "whatsapp", lead });
+        if (!catalog) void loadCatalog();
+      } catch (error) {
+        if (error?.status === 409 && error.body?.lead) {
+          push("המספר כבר קיים, פותח את הליד");
+          contactActions.open(error.body.lead);
+          return;
+        }
+        throw error;
+      }
+    });
+  };
+
   const toggleAutomation = async () => {
     if (!meta || automationBusy) return;
     setAutomationBusy(true);
@@ -226,7 +425,7 @@ export default function App() {
   }
 
   return (
-    <div className={`shell ${page !== "automations" && selectedId ? "has-detail" : ""}`}>
+    <div className={`shell page-${page} ${(page === "crm" || page === "messages") && selectedId ? "has-detail" : ""}`}>
       <AppHeader
         meta={meta}
         onToggleAutomation={toggleAutomation}
@@ -250,7 +449,8 @@ export default function App() {
         </div>
         <div className="automation-home__foot"><p>צפייה במה שהתקבל ובתשובות שנשלחו</p><button type="button" className="btn" onClick={() => navigate("messages")}>פתח הודעות</button></div>
       </main>}
-      {page !== "automations" && <main className="workspace">
+      {page === "today" && <TodayView today={today} timezone={meta?.timezone ?? "Asia/Jerusalem"} actions={contactActions} onAddLead={() => setSheet({ type: "add" })} onRefresh={() => refresh({ silent: true })} />}
+      {(page === "crm" || page === "messages") && <main className="workspace">
 
         <LeadList
           crm={page === "crm"}
@@ -276,8 +476,14 @@ export default function App() {
             statuses={meta?.statuses ?? []}
             timezone={meta?.timezone ?? "Asia/Jerusalem"}
             onPatch={patchLead}
+            onWhatsApp={contactActions.whatsapp}
+            onCall={contactActions.call}
             onAddNote={addNote}
-            onClose={() => select(null)}
+            onClose={() => {
+              const back = returnTo.current;
+              returnTo.current = null;
+              if (back && back !== page) navigate(back); else select(null);
+            }}
             busy={busy}
           />
         ) : (
@@ -287,6 +493,12 @@ export default function App() {
         )}
       </main>}
 
+      {sheet?.type === "whatsapp" && <WhatsAppSheet key={sheet.lead.id} lead={sheet.lead} catalog={catalog} onReload={() => void loadCatalog(true)} onSent={onWhatsAppSent} onClose={closeSheet} queue={queue ? { position: queue.index + 1, total: queue.leads.length, onSkip: () => advanceQueue(queue) } : null} />}
+      {sheet?.type === "call" && <CallSheet lead={sheet.lead} busy={sheetBusy} onDone={onCallDone} onClose={() => { clearPendingCall(); setSheet(null); }} />}
+      {sheet?.type === "lead" && <LeadSheet key={sheet.lead.id} lead={sheet.lead} timezone={meta?.timezone ?? "Asia/Jerusalem"} busy={sheetBusy} onWhatsApp={contactActions.whatsapp} onCall={contactActions.call} onLogCall={() => setSheet({ type: "call", lead: sheet.lead })} onSnooze={(days) => snooze(sheet.lead, days)} onSaveNotes={onSaveNotes} onOpenFull={() => contactActions.open(sheet.lead)} onClose={() => setSheet(null)} />}
+      {sheet?.type === "add" && <AddLeadSheet busy={sheetBusy} onCreate={onCreateLead} onClose={() => setSheet(null)} />}
+
+      <BottomNav page={page} onNavigate={navigate} badges={{ today: today ? today.calls.length + today.fresh.length + today.due.length : 0 }} />
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </div>
   );

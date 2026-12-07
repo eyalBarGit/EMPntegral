@@ -10,8 +10,13 @@ export class ApiError extends Error {
 const MESSAGES = {
   phone_belongs_to_another_lead: "מספר הטלפון כבר משויך לליד אחר",
   invalid_status: "סטטוס לא חוקי",
+  undo_expired: "עבר יותר מדי זמן, אי אפשר לבטל",
+  already_undone: "הפעולה כבר בוטלה",
   invalid_body: "הנתונים שנשלחו אינם תקינים",
   not_found: "הליד לא נמצא",
+  invalid_phone: "מספר הטלפון לא תקין",
+  phone_exists: "המספר כבר קיים במערכת",
+  unknown_template: "התבנית לא נמצאה, נסה לרענן",
   unauthorized: "פג תוקף החיבור, יש להתחבר מחדש",
 };
 
@@ -64,4 +69,11 @@ export const api = {
   markRead: (id, through) => request(`/leads/${id}/read`, { method: "POST", body: { through } }),
   patchLead: (id, patch) => request(`/leads/${id}`, { method: "PATCH", body: patch }),
   addNote: (id, body) => request(`/leads/${id}/notes`, { method: "POST", body: { body } }),
+
+  today: () => request("/today"),
+  templates: (fresh = false) => request("/templates" + (fresh ? "?fresh=true" : "")),
+  createLead: (lead) => request("/leads", { method: "POST", body: lead }),
+  logContact: (id, contact) => request(`/leads/${id}/contact`, { method: "POST", body: contact }),
+  snooze: (id, days) => request(`/leads/${id}/snooze`, { method: "POST", body: { days } }),
+  undo: (id, eventId) => request(`/leads/${id}/undo/${eventId}`, { method: "POST" }),
 };

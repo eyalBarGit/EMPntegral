@@ -18,6 +18,16 @@ import { getDb } from "../db/index.js";
 import { TRIGGER_TEMPLATES, normalizeOpening } from "../lib/triggers.js";
 import { getAutomation, setAutomation, getTriggerRules, setTriggerRules } from "../db/settings.js";
 import { requireAuth } from "./auth.js";
+import { findTemplate, getCatalog, templatesConfigured } from "../lib/template-catalog.js";
+import {
+  CALL_OUTCOMES,
+  bucketToday,
+  isClosed,
+  startOfToday,
+  planAfterCall,
+  planAfterFreeMessage,
+  planAfterTemplate,
+} from "../flow/contacts.js";
 
 export const apiRouter = Router();
 
@@ -39,6 +49,7 @@ apiRouter.get("/meta", async (_req, res) => {
       whatsapp: whatsappConfigured(),
       whatsappEnabled: config.WHATSAPP_ENABLED,
       telegram: telegramConfigured(),
+      templates: templatesConfigured(),
     },
     automationEnabled: (await getAutomation()).enabled,
   });
@@ -215,6 +226,11 @@ apiRouter.patch("/leads/:id", async (req, res) => {
   }
   if (body.call_time_raw !== undefined) patch.call_time_raw = body.call_time_raw;
 
+  // Keep the today list in step with manual changes: a scheduled call is the
+  // next action, and a closed lead has none.
+  if (body.call_time) patch.next_action_at = body.call_time;
+  if (patch.status && isClosed(patch.status)) patch.next_action_at = null;
+
   try {
     res.json({ lead: serialize(await leadsRepo.update(lead.id, patch)) });
   } catch (error) {
@@ -255,4 +271,183 @@ apiRouter.post("/leads/:id/notes", async (req, res) => {
   });
 
   res.json({ messages: await messagesRepo.listForLead(lead.id) });
+});
+
+// ---- Manual follow-up from the phone ---------------------------------------
+
+apiRouter.get("/templates", async (req, res) => {
+  res.json(await getCatalog({ fresh: req.query.fresh === "true" }));
+});
+
+/** What needs doing today: calls, new numbers, and follow-ups that came due. */
+/** Contacts and snoozes: what "handled" means, and what "בטל" can revert. */
+const UNDOABLE = new Set(["contact_template", "contact_message", "contact_call", "snoozed"]);
+
+apiRouter.get("/today", async (_req, res) => {
+  const open = await leadsRepo.listOpenWithPhone();
+  const buckets = bucketToday(open, config.TIMEZONE);
+  const shown = [...buckets.calls, ...buckets.fresh, ...buckets.due, ...buckets.stale];
+  const [previews, handledToday] = await Promise.all([
+    messagesRepo.lastInboundFor(shown.map((lead) => lead.id)),
+    eventsRepo.countLeadsHandledSince(startOfToday(config.TIMEZONE), [...UNDOABLE]),
+  ]);
+  const withPreview = (lead) => ({ ...serialize(lead), last_inbound_preview: previews.get(lead.id)?.slice(0, 140) ?? null });
+  res.json({
+    calls: buckets.calls.map(withPreview),
+    fresh: buckets.fresh.map(withPreview),
+    due: buckets.due.map(withPreview),
+    stale: buckets.stale.map(withPreview),
+    later: buckets.later,
+    handledToday,
+  });
+});
+
+const createLeadSchema = z.object({
+  name: z.string().trim().max(200).default(""),
+  phone: z.string().trim().min(1).max(40),
+  notes: z.string().trim().max(5000).default(""),
+}).strict();
+
+/** Adds a lead by hand. A number that already exists opens the existing lead. */
+apiRouter.post("/leads", async (req, res) => {
+  const parsed = createLeadSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const phone = normalizePhone(parsed.data.phone, { defaultCountryCode: config.DEFAULT_COUNTRY_CODE });
+  if (!phone) return res.status(400).json({ error: "invalid_phone" });
+
+  const { lead, existing } = await leadsRepo.createManual({ ...parsed.data, phone });
+  if (existing) return res.status(409).json({ error: "phone_exists", lead: serialize(existing) });
+
+  await eventsRepo.log(lead.id, "lead_created_manually");
+  res.status(201).json({ lead: serialize(lead) });
+});
+
+const contactSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("template"),
+    templateId: z.string().min(1).max(100),
+    /** The final text after variables were filled in, as it was opened in WhatsApp. */
+    body: z.string().max(4000).optional(),
+  }).strict(),
+  z.object({ kind: z.literal("message") }).strict(),
+  z.object({
+    kind: z.literal("call"),
+    outcome: z.enum(CALL_OUTCOMES),
+    note: z.string().trim().max(2000).optional(),
+  }).strict(),
+]);
+
+const CALL_NOTE_PREFIX = {
+  talked: "📞 דיברנו",
+  no_answer: "📞 לא ענה",
+  registered: "✅ נרשם",
+  not_relevant: "✖ לא רלוונטי",
+};
+
+/**
+ * Logs a contact you made outside the system (your own WhatsApp or phone) and
+ * moves the lead along: status, last contact, and when it comes back to you.
+ */
+apiRouter.post("/leads/:id/contact", async (req, res) => {
+  const lead = await leadsRepo.findById(Number(req.params.id));
+  if (!lead) return res.status(404).json({ error: "not_found" });
+
+  const parsed = contactSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+  const body = parsed.data;
+  const now = new Date();
+  let patch;
+  let message = null;
+  let eventType;
+  let eventData;
+
+  if (body.kind === "template") {
+    const found = await findTemplate(body.templateId);
+    if (!found) return res.status(400).json({ error: "unknown_template" });
+    patch = planAfterTemplate(lead, { title: found.template.title, categoryName: found.categoryName }, now);
+    message = await messagesRepo.record({
+      leadId: lead.id,
+      channel: "whatsapp",
+      direction: "out",
+      body: body.body?.trim() || found.template.content,
+      externalId: null,
+      meta: { manual: true, template: found.template.title, category: found.categoryName || null },
+    });
+    eventType = "contact_template";
+    eventData = { template: found.template.title };
+  } else if (body.kind === "message") {
+    patch = planAfterFreeMessage(lead, now);
+    eventType = "contact_message";
+    eventData = {};
+  } else {
+    patch = planAfterCall(lead, body.outcome, now);
+    message = await messagesRepo.record({
+      leadId: lead.id,
+      channel: "system",
+      direction: "out",
+      body: body.note ? `${CALL_NOTE_PREFIX[body.outcome]}: ${body.note}` : CALL_NOTE_PREFIX[body.outcome],
+      externalId: null,
+      meta: { manual: true, call: body.outcome },
+    });
+    eventType = "contact_call";
+    eventData = { outcome: body.outcome };
+  }
+
+  const undo = await eventsRepo.log(lead.id, eventType, {
+    ...eventData,
+    previous: previousValues(lead, patch),
+    message_id: message?.id ?? null,
+  });
+  if (patch.status !== lead.status) {
+    await eventsRepo.log(lead.id, "status_changed_by_contact", { from: lead.status, to: patch.status });
+  }
+  res.json({ lead: serialize(await leadsRepo.update(lead.id, patch)), undo });
+});
+
+/** The lead's values for every field a patch is about to change, so it can be undone. */
+function previousValues(lead, patch) {
+  return Object.fromEntries(Object.keys(patch).map((key) => [key, lead[key] ?? null]));
+}
+
+const snoozeSchema = z.object({ days: z.number().int().min(1).max(90) }).strict();
+
+/** "Not today": pushes the lead's next action forward without logging a contact. */
+apiRouter.post("/leads/:id/snooze", async (req, res) => {
+  const lead = await leadsRepo.findById(Number(req.params.id));
+  if (!lead) return res.status(404).json({ error: "not_found" });
+  const parsed = snoozeSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const next = new Date(Date.now() + parsed.data.days * 86_400_000);
+  // A lead you never contacted would stay in "new" forever; snoozing it means
+  // you saw it, so it moves to the follow-up track.
+  const patch = { next_action_at: next };
+  if (!lead.last_contact_at) {
+    patch.last_contact_at = new Date();
+    patch.last_contact_summary = "נדחה בלי פנייה";
+  }
+  const undo = await eventsRepo.log(lead.id, "snoozed", { days: parsed.data.days, previous: previousValues(lead, patch) });
+  res.json({ lead: serialize(await leadsRepo.update(lead.id, patch)), undo });
+});
+
+const UNDO_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Reverts a contact or snooze logged by mistake, from the "בטל" button that
+ * follows it: the lead's fields go back and the logged bubble is removed.
+ */
+apiRouter.post("/leads/:id/undo/:eventId", async (req, res) => {
+  const lead = await leadsRepo.findById(Number(req.params.id));
+  if (!lead) return res.status(404).json({ error: "not_found" });
+  const event = await eventsRepo.findById(String(req.params.eventId));
+  if (!event || event.lead_id !== lead.id || !UNDOABLE.has(event.type) || !event.data?.previous) {
+    return res.status(404).json({ error: "not_found" });
+  }
+  if (Date.now() - Date.parse(event.created_at) > UNDO_WINDOW_MS) return res.status(409).json({ error: "undo_expired" });
+  if (!(await eventsRepo.markUndone(event.id))) return res.status(409).json({ error: "already_undone" });
+
+  if (event.data.message_id) await messagesRepo.remove(event.data.message_id);
+  await eventsRepo.log(lead.id, "contact_undone", { type: event.type });
+  res.json({ lead: serialize(await leadsRepo.update(lead.id, event.data.previous)) });
 });

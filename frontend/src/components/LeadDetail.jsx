@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { formatDateTime, fromLocalInput, toLocalInput } from "../lib/datetime.js";
+import { formatDateTime, formatRelative, fromLocalInput, toLocalInput } from "../lib/datetime.js";
 import Conversation from "./Conversation.jsx";
+import Icon from "./Icon.jsx";
+
+/** Runs a menu choice and folds the menu away. */
+const fromMenu = (action) => (event) => {
+  event.currentTarget.closest("details")?.removeAttribute("open");
+  action();
+};
 
 
 const EVENT_LABEL = {
@@ -22,6 +29,13 @@ const EVENT_LABEL = {
   automation_resumed: "אוטומציה חודשה",
   automation_skipped: "אוטומציה דילגה",
   status_changed_manually: "שינוי סטטוס ידני",
+  status_changed_by_contact: "סטטוס עודכן לפי הפנייה",
+  contact_template: "נשלחה תבנית בוואטסאפ",
+  contact_message: "נפתח צ'אט וואטסאפ",
+  contact_call: "תועדה שיחה",
+  snoozed: "נדחה למועד מאוחר יותר",
+  contact_undone: "פעולה בוטלה",
+  lead_created_manually: "ליד נוסף ידנית",
   instagram_non_text: "התקבלה הודעה שאינה טקסט",
 };
 
@@ -36,9 +50,9 @@ function useDraft(leadId, field, fallback) {
   }, [key, value, fallback]);
   return [value, setValue];
 }
-const SOURCE = { instagram_dm: "הודעה באינסטגרם", instagram_ad: "מודעת אינסטגרם", instagram_reel: "תגובה לריל" };
+const SOURCE = { instagram_dm: "הודעה באינסטגרם", instagram_ad: "מודעת אינסטגרם", instagram_reel: "תגובה לריל", manual: "נוסף ידנית" };
 
-export default function LeadDetail({ detail, statuses, timezone, onPatch, onAddNote, onClose, busy, crm = false }) {
+export default function LeadDetail({ detail, statuses, timezone, onPatch, onAddNote, onClose, onWhatsApp, onCall, busy, crm = false }) {
   const { lead, messages, events } = detail;
   const [notes, setNotes] = useDraft(lead.id, "notes", lead.notes ?? "");
   const [callTime, setCallTime] = useDraft(lead.id, "call", toLocalInput(lead.call_time, timezone));
@@ -59,7 +73,7 @@ export default function LeadDetail({ detail, statuses, timezone, onPatch, onAddN
   return <section className="panel panel--detail lead-workspace">
     <header className="lead-header">
       <div className="lead-header__identity">
-        <button type="button" className="btn btn--ghost detail__back" onClick={onClose}>חזרה</button>
+        <button type="button" className="icon-btn detail__back" onClick={onClose} aria-label="חזרה"><Icon name="back" size={22} /></button>
         <div><h2>{title}</h2><div className="lead-header__meta">
           {lead.ig_username && <a className="link" href={"https://instagram.com/" + lead.ig_username} target="_blank" rel="noreferrer" dir="ltr">@{lead.ig_username}</a>}
           <span>{SOURCE[lead.source] ?? lead.source}</span>
@@ -68,19 +82,21 @@ export default function LeadDetail({ detail, statuses, timezone, onPatch, onAddN
         {crm && <label className="lead-header__status"><span className="sr-only">סטטוס הפנייה</span><select className="input" value={lead.status} disabled={busy} onChange={event => onPatch({ status: event.target.value })}>{statuses.map(status => <option key={status.value} value={status.value}>{status.label}</option>)}</select></label>}
       </div>
       <div className="lead-toolbar">
-        {crm && lead.whatsapp_url && <a className="btn btn--primary btn--sm" href={lead.whatsapp_url} target="_blank" rel="noreferrer">פתח בוואטסאפ</a>}
-        {crm && lead.tel_url && <a className="btn btn--sm" href={lead.tel_url}>חייג</a>}
-        {crm && <button type="button" className={"btn btn--sm " + (panel === "call" ? "is-selected" : "btn--ghost")} onClick={() => toggle("call")} aria-expanded={panel === "call"}>{lead.call_time ? "שנה מועד" : "קבע שיחה"}</button>}
-        {crm && <button type="button" className={"btn btn--sm " + (panel === "notes" ? "is-selected" : "btn--ghost")} onClick={() => toggle("notes")} aria-expanded={panel === "notes"}>הערות{notesDirty ? " · טיוטה" : ""}</button>}
+        {crm && lead.phone && <button type="button" className="btn btn--wa btn--sm" onClick={() => onWhatsApp(lead)}><Icon name="chat" size={17} />וואטסאפ</button>}
+        {crm && lead.tel_url && <a className="btn btn--sm" href={lead.tel_url} onClick={() => onCall(lead)}><Icon name="phone" size={17} />חייג</a>}
+        {crm && lead.phone && <button type="button" className="btn btn--ghost btn--sm" onClick={() => onCall(lead)}><Icon name="phoneLog" size={17} />תעד שיחה</button>}
         {!crm && <button type="button" className="btn btn--sm btn--ghost" disabled={busy} onClick={() => onPatch({ automation_paused: !lead.automation_paused })}>{lead.automation_paused ? "חדש מענה לאיש הקשר" : "השהה מענה לאיש הקשר"}</button>}
-        {crm && <details className="lead-menu"><summary className="btn btn--sm btn--ghost">פעולות נוספות</summary><div>
-          <button type="button" disabled={busy} onClick={() => onPatch({ automation_paused: !lead.automation_paused })}>{lead.automation_paused ? "חדש אוטומציה לליד" : "העבר לטיפול ידני"}</button>
-          <button type="button" disabled={busy || lead.status === "registered"} onClick={() => onPatch({ status: "registered" })}>סמן כנרשם</button>
-          <button type="button" disabled={busy || lead.status === "not_relevant"} onClick={() => onPatch({ status: "not_relevant" })}>סמן כלא רלוונטי</button>
-          <button type="button" onClick={() => toggle("manual")}>תעד הודעה שנשלחה מחוץ למערכת</button>
+        {crm && <details className="lead-menu"><summary className="btn btn--sm btn--ghost" aria-label="פעולות נוספות"><Icon name="more" size={18} /></summary><div>
+          <button type="button" onClick={fromMenu(() => toggle("call"))}>{lead.call_time ? "שנה מועד שיחה" : "קבע מועד לשיחה"}</button>
+          <button type="button" onClick={fromMenu(() => toggle("notes"))}>{lead.notes ? "ערוך הערה" : "הוסף הערה"}{notesDirty ? " · טיוטה" : ""}</button>
+          <button type="button" disabled={busy || lead.status === "registered"} onClick={fromMenu(() => onPatch({ status: "registered" }))}>סמן כנרשם</button>
+          <button type="button" disabled={busy || lead.status === "not_relevant"} onClick={fromMenu(() => onPatch({ status: "not_relevant" }))}>סמן כלא רלוונטי</button>
+          <button type="button" onClick={fromMenu(() => toggle("manual"))}>תעד הודעה שנשלחה מחוץ למערכת</button>
+          <button type="button" disabled={busy} onClick={fromMenu(() => onPatch({ automation_paused: !lead.automation_paused }))}>{lead.automation_paused ? "חדש אוטומציה לליד" : "העבר לטיפול ידני"}</button>
         </div></details>}
         {lead.automation_paused && <span className="tag tag--paused">טיפול ידני</span>}
       </div>
+      {crm && <p className="lead-contact"><span>{lead.last_contact_at ? `${lead.last_contact_summary} · ${formatRelative(lead.last_contact_at)}` : "עוד לא פנית"}</span>{lead.next_action_at ? <b>לחזור {formatDateTime(lead.next_action_at, timezone).slice(0, 5)}</b> : null}</p>}
       {crm && (lead.call_time || lead.notes) && <div className="lead-summary">
         {lead.call_time && <button type="button" onClick={() => toggle("call")}>שיחה: {formatDateTime(lead.call_time, timezone)}</button>}
         {lead.notes && <button type="button" onClick={() => toggle("notes")} title={lead.notes}>הערה: {lead.notes.slice(0, 100)}{lead.notes.length > 100 ? "…" : ""}</button>}

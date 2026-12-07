@@ -29,6 +29,10 @@ import {
  * @property {string|null} whatsapp_sent_at
  * @property {string|null} last_inbound_at
  * @property {string|null} last_outbound_at
+ * @property {string|null} last_contact_at     Last time you reached out by hand (template, call).
+ * @property {string|null} last_contact_summary One line describing that contact.
+ * @property {string|null} next_action_at      When the lead comes back to the today list.
+ * @property {number} no_answer_count          Unanswered calls in a row.
  * @property {string} created_at
  * @property {string} updated_at
  */
@@ -53,6 +57,10 @@ const toLead = (doc) => ({
   last_inbound_at: toIso(doc.last_inbound_at),
   last_read_at: toIso(doc.last_read_at),
   last_outbound_at: toIso(doc.last_outbound_at),
+  last_contact_at: toIso(doc.last_contact_at),
+  last_contact_summary: doc.last_contact_summary ?? null,
+  next_action_at: toIso(doc.next_action_at),
+  no_answer_count: doc.no_answer_count ?? 0,
   created_at: doc.created_at.toISOString(),
   updated_at: doc.updated_at.toISOString(),
 });
@@ -64,6 +72,8 @@ const DATE_FIELDS = new Set([
   "whatsapp_sent_at",
   "last_inbound_at",
   "last_outbound_at",
+  "last_contact_at",
+  "next_action_at",
 ]);
 
 /** Fields a caller may patch. Anything not listed here is ignored. */
@@ -83,6 +93,10 @@ const UPDATABLE = new Set([
   "whatsapp_sent_at",
   "last_inbound_at",
   "last_outbound_at",
+  "last_contact_at",
+  "last_contact_summary",
+  "next_action_at",
+  "no_answer_count",
 ]);
 
 /** Normalizes a patch into BSON values: dates as Date, everything else as-is. */
@@ -172,6 +186,63 @@ export async function getOrCreateByIgId(input) {
     if (!winner) throw error;
     return { lead: toLead(winner), created: false };
   }
+}
+
+/**
+ * A lead you add by hand from the phone: someone who called, wrote through the
+ * website or was referred. Returns { lead: null, existing } when the number
+ * already belongs to a lead, so the caller can open that one instead.
+ */
+export async function createManual({ name, phone, notes = "" }) {
+  const existing = await findByPhone(phone);
+  if (existing) return { lead: null, existing };
+
+  const now = nowDate();
+  const doc = {
+    _id: await nextSequence("leads"),
+    ig_id: null,
+    ig_username: null,
+    name: name || null,
+    phone,
+    status: "phone_received",
+    source: "manual",
+    source_ref: null,
+    notes,
+    call_time: null,
+    call_time_raw: null,
+    reminder_sent_at: null,
+    automation_paused: true,
+    welcome_sent_at: null,
+    whatsapp_sent_at: null,
+    last_inbound_at: null,
+    last_outbound_at: null,
+    last_contact_at: null,
+    last_contact_summary: null,
+    next_action_at: null,
+    no_answer_count: 0,
+    created_at: now,
+    updated_at: now,
+  };
+
+  try {
+    await leads().insertOne(doc);
+    return { lead: toLead(doc), existing: null };
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    return { lead: null, existing: await findByPhone(phone) };
+  }
+}
+
+/** Every lead with a phone that is not closed: the pool the today list is built from. */
+export async function listOpenWithPhone() {
+  const docs = await leads()
+    .find({
+      phone: { $type: "string", $regex: /\S/ },
+      status: { $nin: ["registered", "not_relevant"] },
+    })
+    .limit(2000)
+    .toArray();
+  return docs.map(toLead);
 }
 
 export async function update(id, patch) {

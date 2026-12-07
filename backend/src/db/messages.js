@@ -37,6 +37,23 @@ export async function record(input) {
   }
 }
 
+/** The newest message each lead sent, as it is, for a one-line preview in lists. */
+export async function lastInboundFor(leadIds) {
+  if (leadIds.length === 0) return new Map();
+  const rows = await messages()
+    .aggregate([
+      { $match: { lead_id: { $in: leadIds }, direction: "in" } },
+      { $sort: { created_at: -1 } },
+      { $group: { _id: "$lead_id", body: { $first: "$body" } } },
+    ])
+    .toArray();
+  return new Map(rows.filter((row) => row.body?.trim()).map((row) => [row._id, row.body]));
+}
+
+export async function remove(id) {
+  await messages().deleteOne({ _id: id });
+}
+
 export async function listForLead(leadId, limit = 200) {
   const docs = await messages()
     .find({ lead_id: leadId })

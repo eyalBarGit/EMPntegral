@@ -78,6 +78,13 @@ const schema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().default(""),
   TELEGRAM_CHAT_ID: z.string().default(""),
 
+  // WhatsApp message templates live in the separate "EMP- whatsapp" app. Read
+  // them over its integration endpoint, or straight from its data folder when
+  // both run on the same machine. Leave all three empty to hide templates.
+  TEMPLATES_API_URL: z.string().default(""),
+  TEMPLATES_API_TOKEN: z.string().default(""),
+  TEMPLATES_DATA_DIR: z.string().default(""),
+
   AUTOMATION_ENABLED: boolish(true),
   CALL_REMINDER_MINUTES_BEFORE: z.coerce.number().int().min(0).default(10),
 });

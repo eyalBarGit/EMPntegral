@@ -8,6 +8,7 @@ const TONE = {
   follow_up: "wait",
   no_answer: "wait",
   call_scheduled: "sched",
+  registering: "sched",
   registered: "done",
   not_relevant: "muted",
   manual: "muted",
