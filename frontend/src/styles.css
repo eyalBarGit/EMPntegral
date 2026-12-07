@@ -1450,7 +1450,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--brand-text); }
 
 @media (max-width: 640px) {
   /* The bottom bar replaces the top navigation; account actions stay on the automations page. */
-  .shell { padding-bottom: calc(62px + env(safe-area-inset-bottom)); }
+  .shell { padding-bottom: var(--nav-h, calc(62px + env(safe-area-inset-bottom))); }
   .shell:not(.page-automations) .topbar { display: none; }
   .brand-logo--nav { width: 30px; height: 40px; }
 
@@ -1462,9 +1462,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--brand-text); }
   .bottom-nav__icon b { position: absolute; top: -3px; inset-inline-end: 4px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 99px; background: var(--brand); color: var(--on-solid); font-size: 0.66rem; line-height: 17px; text-align: center; }
 
   .today { padding: 14px 12px 24px; }
-  .fab { right: 16px; bottom: calc(78px + env(safe-area-inset-bottom)); }
+  .fab { right: 16px; bottom: calc(var(--nav-h, calc(62px + env(safe-area-inset-bottom))) + 16px); }
   /* Above the bottom bar, full width, where the thumb already is. */
-  .toast-stack { z-index: 80; left: 12px; right: 12px; bottom: calc(74px + env(safe-area-inset-bottom)); }
+  .toast-stack { z-index: 80; left: 12px; right: 12px; bottom: calc(var(--nav-h, calc(62px + env(safe-area-inset-bottom))) + 12px); }
   .toast { justify-content: space-between; min-height: 48px; }
   .today { padding-top: calc(14px + env(safe-area-inset-top)); padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right)); }
 
@@ -1582,4 +1582,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--brand-text); }
   .topbar__end { gap: 6px; }
   .topbar__alert, .auto-switch span { white-space: nowrap; }
   .auto-switch { gap: 8px; padding-inline-start: 10px; }
+}
+
+@media (max-width: 640px) {
+  /* A little air under the last row, so it never ends flush against the bottom bar. */
+  .lead-list { padding-bottom: 12px; }
 }
